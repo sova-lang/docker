@@ -91,15 +91,24 @@ jobs:
 
       - name: Export digest
         run: |
-          mkdir -p /tmp/digests
+          # `runner.temp` resolves to a workspace-local tmp dir (typically
+          # `/home/runner/work/_temp`) — using it instead of `/tmp` means
+          # `actions/upload-artifact@v4` strips the runner-internal prefix
+          # and the artifact contains the file at its root. With absolute
+          # `/tmp/...` paths v4 preserves the directory chain, so the
+          # downloader gets `tmp/digests/<hex>` nested under whatever
+          # download path you pick — and `for d in *` then matches a `tmp`
+          # directory instead of a digest hex, producing the `no sources
+          # specified` failure we hit on the first publish run.
+          mkdir -p "${{ runner.temp }}/digests"
           digest="${{ steps.build.outputs.digest }}"
-          echo "${digest}" > "/tmp/digests/${digest#sha256:}"
+          touch "${{ runner.temp }}/digests/${digest#sha256:}"
 
       - name: Upload digest artifact
         uses: actions/upload-artifact@v4
         with:
           name: digests-${{ matrix.runner_arch }}
-          path: /tmp/digests/*
+          path: ${{ runner.temp }}/digests/*
           if-no-files-found: error
           retention-days: 1
 
@@ -111,9 +120,18 @@ jobs:
       - name: Download digests
         uses: actions/download-artifact@v4
         with:
-          path: /tmp/digests
+          path: ${{ runner.temp }}/digests
           pattern: digests-*
           merge-multiple: true
+
+      - name: Inspect downloaded digests
+        # Surface what we actually got from the artifact store so the next
+        # step's "no sources specified" failure (if it ever reappears) has
+        # a paper trail attached. Lists everything under runner.temp/digests
+        # plus a `find` so nested paths show up too.
+        run: |
+          ls -la "${{ runner.temp }}/digests" || true
+          find "${{ runner.temp }}/digests" -type f -maxdepth 4 || true
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -166,14 +184,28 @@ jobs:
           echo "EOF" >> "$GITHUB_OUTPUT"
 
       - name: Create & push multi-arch manifest
-        working-directory: /tmp/digests
         run: |
           set -euo pipefail
+          shopt -s nullglob
           IMAGE="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}"
+          DIGESTS_DIR="${{ runner.temp }}/digests"
+          # Walk EVERY file under the download dir — `find` handles both
+          # the flat layout (digest hex files at the root) and any nested
+          # variant some future artifact-action version might produce.
+          # Each file's basename IS the digest hex; that's the contract
+          # set by the per-arch `Export digest` step (`touch <hex>`).
           REFS=()
-          for d in *; do
-            REFS+=("${IMAGE}@sha256:${d}")
-          done
+          while IFS= read -r f; do
+            digest="$(basename "$f")"
+            REFS+=("${IMAGE}@sha256:${digest}")
+          done < <(find "$DIGESTS_DIR" -type f)
+          if [ ${#REFS[@]} -eq 0 ]; then
+            echo "no digest files found under $DIGESTS_DIR — upstream Build & push step probably failed silently" >&2
+            ls -la "$DIGESTS_DIR" >&2 || true
+            exit 1
+          fi
+          echo "creating manifest with ${#REFS[@]} per-platform digest(s):"
+          printf '  %s\n' "${REFS[@]}"
           docker buildx imagetools create \
             ${{ steps.tags.outputs.tag_args }} \
             "${REFS[@]}"
