@@ -1,0 +1,186 @@
+name: publish
+
+# Triggered when a tag like `v1.2.3` is pushed (intended to match a
+# Sova release tag — push the same version here once the Sova
+# `release` workflow has produced the linux tarballs the Dockerfile
+# downloads). Also runs on push to main (publishes :latest only), and
+# is available via workflow_dispatch for one-off builds against a
+# pinned Sova version without needing a docker-repo tag.
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      sova_version:
+        description: 'Sova release tag to bake in (e.g. v1.2.3 or "latest")'
+        required: true
+        type: string
+        default: latest
+      push_latest:
+        description: 'Also tag as :latest'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository_owner }}/sova
+
+jobs:
+  publish:
+    name: build & push (${{ matrix.platform }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner_arch: amd64
+          - platform: linux/arm64
+            runner_arch: arm64
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve Sova version
+        id: ver
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            SOVA_VERSION="${{ inputs.sova_version }}"
+          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            SOVA_VERSION="${{ github.ref_name }}"
+          else
+            SOVA_VERSION="latest"
+          fi
+          echo "sova_version=${SOVA_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Building for Sova ${SOVA_VERSION}"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build & push (per-platform digest)
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            SOVA_VERSION=${{ steps.ver.outputs.sova_version }}
+          outputs: |
+            type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=${{ matrix.runner_arch }}
+          cache-to: type=gha,scope=${{ matrix.runner_arch }},mode=max
+
+      - name: Export digest
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.build.outputs.digest }}"
+          echo "${digest}" > "/tmp/digests/${digest#sha256:}"
+
+      - name: Upload digest artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ matrix.runner_arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    name: assemble multi-arch manifest
+    runs-on: ubuntu-latest
+    needs: publish
+    steps:
+      - name: Download digests
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute tags
+        id: tags
+        run: |
+          set -euo pipefail
+          IMAGE="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}"
+          TAGS=()
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            VERSION_INPUT="${{ inputs.sova_version }}"
+            if [ "$VERSION_INPUT" = "latest" ]; then
+              TAGS+=("${IMAGE}:latest")
+            else
+              TAGS+=("${IMAGE}:${VERSION_INPUT}")
+              if [ "${{ inputs.push_latest }}" = "true" ]; then
+                TAGS+=("${IMAGE}:latest")
+              fi
+            fi
+          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            TAG="${{ github.ref_name }}"
+            VER="${TAG#v}"
+            MAJOR="${VER%%.*}"
+            MINOR_REST="${VER#${MAJOR}.}"
+            MINOR="${MINOR_REST%%.*}"
+            TAGS+=("${IMAGE}:${TAG}")
+            TAGS+=("${IMAGE}:${MAJOR}.${MINOR}")
+            TAGS+=("${IMAGE}:${MAJOR}")
+            TAGS+=("${IMAGE}:latest")
+          else
+            # push to main → :main + :latest
+            TAGS+=("${IMAGE}:main")
+            TAGS+=("${IMAGE}:latest")
+          fi
+          {
+            echo "tag_args<<EOF"
+            for t in "${TAGS[@]}"; do echo "--tag $t"; done
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+          echo "tags<<EOF" >> "$GITHUB_OUTPUT"
+          for t in "${TAGS[@]}"; do echo "$t"; done
+          echo "EOF" >> "$GITHUB_OUTPUT"
+
+      - name: Create & push multi-arch manifest
+        working-directory: /tmp/digests
+        run: |
+          set -euo pipefail
+          IMAGE="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}"
+          REFS=()
+          for d in *; do
+            REFS+=("${IMAGE}@sha256:${d}")
+          done
+          docker buildx imagetools create \
+            ${{ steps.tags.outputs.tag_args }} \
+            "${REFS[@]}"
+
+      - name: Inspect published image
+        run: |
+          IMAGE="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}"
+          # Pick any single tag for inspection — they all point to the same manifest.
+          FIRST_TAG=$(echo '${{ steps.tags.outputs.tags }}' | head -n1)
+          docker buildx imagetools inspect "${FIRST_TAG}"
