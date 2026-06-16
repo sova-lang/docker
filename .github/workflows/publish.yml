@@ -175,13 +175,10 @@ jobs:
             TAGS+=("${IMAGE}:latest")
           fi
           {
-            echo "tag_args<<EOF"
-            for t in "${TAGS[@]}"; do echo "--tag $t"; done
+            echo "tags<<EOF"
+            for t in "${TAGS[@]}"; do echo "$t"; done
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
-          echo "tags<<EOF" >> "$GITHUB_OUTPUT"
-          for t in "${TAGS[@]}"; do echo "$t"; done
-          echo "EOF" >> "$GITHUB_OUTPUT"
 
       - name: Create & push multi-arch manifest
         run: |
@@ -204,11 +201,18 @@ jobs:
             ls -la "$DIGESTS_DIR" >&2 || true
             exit 1
           fi
+          # Build the --tag flags in-shell from the newline-separated `tags`
+          # output. Substituting a multiline output directly into a
+          # backslash-continued command line breaks the continuation (the
+          # first tag line has no trailing `\`), which silently drops the
+          # source refs and yields "no sources specified".
+          TAG_ARGS=()
+          while IFS= read -r t; do
+            [ -n "$t" ] && TAG_ARGS+=(--tag "$t")
+          done <<< '${{ steps.tags.outputs.tags }}'
           echo "creating manifest with ${#REFS[@]} per-platform digest(s):"
           printf '  %s\n' "${REFS[@]}"
-          docker buildx imagetools create \
-            ${{ steps.tags.outputs.tag_args }} \
-            "${REFS[@]}"
+          docker buildx imagetools create "${TAG_ARGS[@]}" "${REFS[@]}"
 
       - name: Inspect published image
         run: |
